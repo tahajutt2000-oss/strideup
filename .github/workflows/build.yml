@@ -1,7 +1,10 @@
-name: Build APK
+name: Build APK and AAB
 on:
   push:
   workflow_dispatch:
+env:
+  KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+  KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,12 +27,54 @@ jobs:
           cp pubspec.yaml /tmp/scaffold/app/pubspec.yaml
           cp android/app/src/main/AndroidManifest.xml /tmp/scaffold/app/android/app/src/main/AndroidManifest.xml
           rm -f /tmp/scaffold/app/test/widget_test.dart
-      - name: Build release APK
+      - name: Generate icons and store graphics
+        working-directory: /tmp/scaffold/app
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
+          python3 "$GITHUB_WORKSPACE/tools/make_assets.py" .
+          flutter pub add --dev flutter_launcher_icons
+          cat > flutter_launcher_icons.yaml <<'EOF'
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon.png"
+            min_sdk_android: 21
+            adaptive_icon_background: "#0D0E12"
+            adaptive_icon_foreground: "assets/icon_fg.png"
+          EOF
+          dart run flutter_launcher_icons
+      - name: Build release APK and App Bundle
         working-directory: /tmp/scaffold/app
         run: |
           flutter pub get
-          flutter build apk --release
+          flutter build apk --release --build-number=${{ github.run_number }}
+          flutter build appbundle --release --build-number=${{ github.run_number }}
+      - name: Report target SDK
+        continue-on-error: true
+        run: |
+          APK=/tmp/scaffold/app/build/app/outputs/flutter-apk/app-release.apk
+          AAPT2=$(ls $ANDROID_HOME/build-tools/*/aapt2 | tail -1)
+          "$AAPT2" dump badging "$APK" | grep -E "^package:|targetSdkVersion" | tee /tmp/badging.txt
+          echo '### Build info' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/badging.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign App Bundle with upload key
+        if: env.KEYSTORE_B64 != ''
+        run: |
+          cd /tmp/scaffold/app/build/app/outputs/bundle/release
+          echo "$KEYSTORE_B64" | base64 -d > /tmp/upload.jks
+          zip -q -d app-release.aab 'META-INF/*' || true
+          jarsigner -keystore /tmp/upload.jks -storepass "$KEYSTORE_PASSWORD" -sigalg SHA256withRSA -digestalg SHA-256 app-release.aab upload
+          jarsigner -verify app-release.aab | tail -2
+          echo 'AAB signed with upload key' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: StrideUp-apk
           path: /tmp/scaffold/app/build/app/outputs/flutter-apk/app-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StrideUp-aab
+          path: /tmp/scaffold/app/build/app/outputs/bundle/release/app-release.aab
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-assets
+          path: /tmp/scaffold/app/store_assets
